@@ -216,7 +216,7 @@ def car_control_sp(handback=False, lead_d_rel=12.0, lead_v_rel=0.0, send_button=
 def set_car_state(cs: CarState, out=None, *, friction_braking=False,
                   radar_acc_active=True, radar_accel=0., radar_hold=False, body_hold=False,
                   lkas_blocked=False, lkas_effective=0, steer_startup_hold=False, lkas_allowed_speed=True, hud_fitted=True, lkas_rejected=0,
-                  crz_btns_counter=0,
+                  crz_btns_counter=0, engine_running=True,
                   cancel_button=0, accel_button=0, decel_button=0,
                   tja_button=0, mrcc_button=0,
                   mrcc_armed_raw=False, cruise_available=None, cruise_enabled=None,
@@ -246,6 +246,7 @@ def set_car_state(cs: CarState, out=None, *, friction_braking=False,
   cs.hud_fitted = hud_fitted
   cs.lkas_rejected = lkas_rejected
   cs.crz_btns_counter = crz_btns_counter
+  cs.engine_running = engine_running
   cs.cancel_button = cancel_button
   cs.accel_button = accel_button
   cs.decel_button = decel_button

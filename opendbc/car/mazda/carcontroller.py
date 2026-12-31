@@ -10,7 +10,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import eps_model, mazdacan
 from opendbc.car.mazda.angle import AngleSender
-from opendbc.car.mazda.longitudinal import AccelShaper, GasTapStop, LeadIcon, StandstillHold
+from opendbc.car.mazda.longitudinal import AccelShaper, GasTapStop, IStopRestart, LeadIcon, StandstillHold
 from opendbc.car.mazda.radar_session import RadarSessionManager, RadarSessionState
 from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, radar_race, radar_teardown
 
@@ -27,6 +27,7 @@ CANCEL_SETTLE_FRAMES = int(CarControllerParams.CANCEL_SETTLE_T / DT_CTRL)
 # The dash hands-on-wheel frame waits this long after lateral or cruise comes on: the driver is
 # on the button, and the EPS-standby banner (1.8 s) can outlive the block that raised it.
 DASH_STEER_WARNING_QUIET_FRAMES = int(2.0 / DT_CTRL)
+CRZ_BTNS_ADDR = 0x9D
 
 
 class DashSteerWarning:
@@ -98,6 +99,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.dash_warning_on_bus = False
     # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request.
     self.angle_sender = AngleSender() if CP.flags & MazdaFlags.ANGLE_EPS else None
+    # An i-stopped engine is restarted with RES before openpilot's own hold is released.
+    self.istop_restart = IStopRestart() if self.radar_race else None
 
   def update(self, CC, CC_SP, CS, now_nanos):
     CS.update_mads_feedback(CC, CC_SP)
@@ -190,7 +193,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.radar_teardown:
       can_sends.extend(self.update_teardown(CC, CC_SP, CS))
     elif self.CP.openpilotLongitudinalControl:
-      can_sends.extend(self.update_longitudinal(CC, CC_SP, CS))
+      # The i-stop restart's RES goes out only on a cycle no other CRZ_BTNS writer has used.
+      crz_btns_busy = self.istop_restart is not None and any(msg[0] == CRZ_BTNS_ADDR for msg in can_sends)
+      can_sends.extend(self.update_longitudinal(CC, CC_SP, CS, crz_btns_busy=crz_btns_busy))
 
     can_sends.extend(self.update_hud(CC, CC_SP, CS))
 
@@ -206,7 +211,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:
     # the wheel's press pattern owns the counter stream until release.
     icbm_suppress = (CC.cruiseControl.cancel or CC.cruiseControl.resume or CS.cancel_button == 1 or
-                     self.mrcc_undo_pending or CS.tja_button == 1)
+                     self.mrcc_undo_pending or CS.tja_button == 1 or
+                     (self.istop_restart is not None and self.istop_restart.pressing))
     if not icbm_suppress:
       can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, CS, self.packer, self.frame, self.last_button_frame))
 
@@ -336,7 +342,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     return can_sends
 
-  def update_longitudinal(self, CC, CC_SP, CS):
+  def update_longitudinal(self, CC, CC_SP, CS, crz_btns_busy=False):
     """openpilot's request for the panda's race slot (mazda_race.h, mazda_race_build).
 
     Sent only while the radar is controlling and openpilot longitudinal is active: otherwise the
@@ -390,6 +396,13 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       self.accel_last = float(np.clip(CS.radar_accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)) \
                         if CS.radar_acc_active else 0.
     sm = self.standstill_hold
+    if self.istop_restart is not None:
+      self.istop_restart.update(long_active, CS.out.standstill, sm.car_has_hold, CS.body_hold, CS.radar_hold,
+                                CS.out.gasPressed, CS.engine_running, stopping, accel_req)
+      if self.istop_restart.holding:
+        # The plan's go does not reach StandstillHold: it keeps the stop, at the stop command, so a body that
+        # lets go on RES gets the stop bits and the brake back (IStopRestart).
+        accel_req = min(accel_req, self.CP.stopAccel)
     sm.update(long_active, stopping or gas_tap_stop, CS.out.standstill,
               accel_req, CS.body_hold, gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo,
               radar_hold=CS.radar_hold)
@@ -410,4 +423,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       can_sends.append(mazdacan.create_read_request(self.packer, self.long_counter, mazdacan.race_read_wave(self.race_read_requests)))
       self.race_read_requests += 1
       self.long_counter += 1
+    if self.istop_restart is not None and self.istop_restart.pressing and not crz_btns_busy and self.frame % 5 == 0:
+      # the existing RES press and rate (update)
+      can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.RESUME))
     return can_sends

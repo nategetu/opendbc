@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import numpy as np
 
 from opendbc.car import DT_CTRL, rate_limit
+from opendbc.car.carlog import carlog
 from opendbc.car.mazda.values import CarControllerParams
 
 # Stock body-latched releases use a RESUME_UNLATCHING pulse of 9 wire frames, the latched-family mode.
@@ -326,3 +327,107 @@ class AccelShaper:
         accel = min(max(accel, CarControllerParams.ACCEL_HOLD_LATCHED),
                     CarControllerParams.ACCEL_RESUME_PULSE_MAX)
     return accel
+
+
+# i-stop restart. ENGINE_DATA RPM reads 650-750 at idle and about 1 with
+# the engine off; the engine counts as running past ENGINE_RUNNING_RPM, either way only once held ENGINE_RUNNING_FRAMES.
+ENGINE_RUNNING_RPM = 500.
+ENGINE_RUNNING_FRAMES = int(0.1 / DT_CTRL)
+# RES is pressed for at most this long to get the engine back; then the hold stays until the plan stops or the car moves.
+ISTOP_PRESS_FRAMES = int(2.0 / DT_CTRL)
+
+
+class EngineRunning:
+  """Whether the engine runs, from ENGINE_DATA RPM, debounced both ways."""
+
+  def __init__(self):
+    self.running = False
+    self.frames = 0
+
+  def update(self, rpm: float) -> bool:
+    above = rpm > ENGINE_RUNNING_RPM
+    self.frames = self.frames + 1 if above != self.running else 0
+    if self.frames >= ENGINE_RUNNING_FRAMES:
+      self.running = above
+      self.frames = 0
+    return self.running
+
+
+class IStopRestart:
+  """Restart an i-stopped engine with RES before a body-latched hold is released (radar race only).
+
+  With the engine off the body ignores RESUME_UNLATCHING, so StandstillHold's pulse and its retry are spent on a
+  car that stays stopped. The owner's manual has RES restart the engine during a cruise hold. So while openpilot owns
+  a body-latched stop (StandstillHold.car_has_hold, not the radar's) with the engine off:
+
+  HOLD:    the plan's go does not reach StandstillHold (holding), so no pulse is sent or used up. Once the plan has
+           asked to go for StandstillHold's release debounce, PRESS.
+  PRESS:   RES at the existing rate (pressing). The plan asking to stop goes back to HOLD; after ISTOP_PRESS_FRAMES
+           without the engine, GAVE_UP. A body that drops its hold on RES gets the stop back from StandstillHold,
+           which is still holding.
+  GAVE_UP: no more RES and the hold stays, until the plan asks to stop or the car moves.
+
+  The engine running ends it in any state, and StandstillHold then starts a fresh release debounce of its own, so
+  the brakes are released only if the plan still asks to go. So do gas, disengaging, the radar's hold and motion.
+  """
+
+  IDLE, HOLD, PRESS, GAVE_UP = "idle", "hold", "press", "gaveUp"
+
+  def __init__(self):
+    self.state = self.IDLE
+    self.release_frames = 0
+    self.standstill_frames = 0
+    self.press_frames = 0
+
+  @property
+  def holding(self) -> bool:
+    return self.state != self.IDLE
+
+  @property
+  def pressing(self) -> bool:
+    return self.state == self.PRESS
+
+  def update(self, long_active: bool, standstill: bool, hold_owned: bool, body_hold: bool, radar_hold: bool,
+             gas_pressed: bool, engine_running: bool, stopping: bool, plan_accel: float) -> None:
+    """hold_owned is StandstillHold.car_has_hold from the previous frame."""
+    # StandstillHold's release debounce, over the plan it no longer sees.
+    self.standstill_frames = self.standstill_frames + 1 if standstill else 0
+    release_accel = RELEASE_ACCEL if self.standstill_frames <= RELEASE_SETTLE_FRAMES else 0.
+    step = RELEASE_DEBOUNCE_FRAMES // RELEASE_FIRM_FRAMES if plan_accel > RELEASE_FIRM_ACCEL else 1
+    self.release_frames = self.release_frames + step if plan_accel > release_accel else 0
+    plan_wants_go = self.release_frames >= RELEASE_DEBOUNCE_FRAMES
+    plan_wants_stop = stopping or plan_accel <= 0.
+
+    prev, reason = self.state, ""
+    if self.state != self.IDLE and not long_active:
+      self.state, reason = self.IDLE, "disengaged"
+    elif self.state != self.IDLE and gas_pressed:
+      self.state, reason = self.IDLE, "gas"
+    elif self.state != self.IDLE and radar_hold:
+      self.state, reason = self.IDLE, "radarHold"
+    elif self.state != self.IDLE and not standstill:
+      self.state, reason = self.IDLE, "moved"
+    elif self.state != self.IDLE and engine_running:
+      self.state, reason = self.IDLE, "engineRunning"
+    elif self.state == self.IDLE:
+      if long_active and standstill and hold_owned and body_hold and not radar_hold and not gas_pressed and not engine_running:
+        self.state, reason = self.HOLD, "engineOff"
+    elif self.state == self.HOLD:
+      if not body_hold:
+        # the body let go with no press of ours: StandstillHold's stop, as without this class
+        self.state, reason = self.IDLE, "bodyReleased"
+      elif plan_wants_go:
+        self.state, reason = self.PRESS, "planGo"
+    elif self.state == self.PRESS:
+      if plan_wants_stop:
+        self.state, reason = self.HOLD, "planStop"
+      elif self.press_frames >= ISTOP_PRESS_FRAMES:
+        self.state, reason = self.GAVE_UP, "noRestart"
+    elif self.state == self.GAVE_UP:
+      if plan_wants_stop:
+        self.state, reason = self.IDLE, "planStop"
+
+    self.press_frames = self.press_frames + 1 if self.state == self.PRESS and prev == self.PRESS else 0
+    if self.state != prev:
+      carlog.info({"event": "mazdaIStopRestart", "from": prev, "to": self.state, "reason": reason,
+                   "bodyHold": body_hold, "planAccel": round(plan_accel, 3)})

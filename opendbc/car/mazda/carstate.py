@@ -8,6 +8,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, AngleFeedback, Cause, HandsOn
 from opendbc.car.mazda.angle_v6 import LawWarning, LawWatch, LimitWatch
 from opendbc.car.mazda.coast import CoastModel
+from opendbc.car.mazda.longitudinal import EngineRunning
 from opendbc.car.mazda.radar_session import RadarSessionManager
 from opendbc.car.mazda.unasked_torque import UnaskedTorque
 from opendbc.car.mazda.values import DBC, GAS_PRESSED_HOLD, GAS_PRESSED_ON, LKAS_LIMITS, CarControllerParams, MazdaFlags, race_echo_window_t, radar_race, \
@@ -181,6 +182,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The PCM's coast line and brake start under the race, logged only (coast.py, CarStateZP.coastModel).
     self.coast_model = CoastModel() if radar_race(CP) else None
     self.coast = None
+    # The engine runs (ENGINE_DATA RPM, debounced), for the i-stop restart under the race (longitudinal.IStopRestart).
+    self.engine_running_filter = EngineRunning() if radar_race(CP) else None
+    self.engine_running = False
 
     # The angle EPS (angle.py): its 0x219 / 0x6B3 telemetry (layout 5), fed raw by the interface and
     # decoded there, every 0x6B3 page included (angle_fb.pages, angle_fb.cal_id), the DRIVE frames the
@@ -412,6 +416,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if self.CP.openpilotLongitudinalControl:
       # The PCM hands the DSC the braking (CRZ_EVENTS, 0x21F) and the DSC answers while it applies it (0x21E).
       self.friction_braking = bool(cp.vl["CRZ_EVENTS"]["BRAKE_REQUEST"]) and bool(cp.vl["NEW_MSG_33"]["BRAKE_ACTIVE"])
+    if self.engine_running_filter is not None:
+      self.engine_running = self.engine_running_filter.update(cp.vl["ENGINE_DATA"]["RPM"])
     if self.coast_model is not None:
       self.coast = self.coast_model.update(ret.vEgoRaw, int(cp.vl["GEAR"]["GEAR_BOX"]), cp.vl["ENGINE_DATA"]["RPM"],
                                            cp.vl["BRAKE"]["VEHICLE_ACC_X"], ret.aEgo, self.friction_braking)

@@ -299,7 +299,7 @@ class SimCar:
     kph = s["v"] * CV.MS_TO_KPH
     hold = s["active"] and s["radar_hold"]
     signals = {
-      "ENGINE_DATA": {"SPEED": kph, "PEDAL_GAS": s["gas"]},
+      "ENGINE_DATA": {"SPEED": kph, "PEDAL_GAS": s["gas"], "RPM": 700},
       "PEDALS": {"ACC_OFF": s["armed"], "ACC_ACTIVE": s["active"], "BRAKE_ON": s["brake"], "STANDSTILL": kph <= 0.1},
       "STEER_TORQUE": {"STEER_TORQUE_SENSOR": s["driver_torque"]},
       "WHEEL_SPEEDS": {w: kph for w in ("FL", "FR", "RL", "RR")},
